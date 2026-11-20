@@ -1168,6 +1168,9 @@ int trilogy_stmt_prepare_send(trilogy_conn_t *conn, const char *stmt, size_t stm
         return err;
     }
 
+    // The response follows the last packet, including any continuation packets.
+    conn->packet_parser.sequence_number = builder.seq;
+
     return begin_write(conn);
 }
 

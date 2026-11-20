@@ -51,6 +51,47 @@ results << client.query("SELECT name FROM users WHERE id = 1; SELECT name FROM u
 results << client.next_result while client.more_results_exist?
 ```
 
+### Prepared statements
+
+`Trilogy#prepare` prepares a statement on the server and returns a `Trilogy::Statement`. Use `?` placeholders for
+parameters and pass their values to `Trilogy::Statement#execute`, which returns a `Trilogy::Result`.
+
+``` ruby
+statement = client.prepare("SELECT * FROM users WHERE id >= ? AND name LIKE ?")
+result = statement.execute(1, "Joe%")
+result = statement.execute(10, "Ann%")
+
+statement.close
+```
+
+Parameters can be `nil`, `true`/`false`, `Integer`, `Float`, `String`, `BigDecimal`, `Time`, `DateTime` or `Date`.
+Strings are converted to the connection encoding; binary strings are sent as they are. Results are cast the same way
+as `Trilogy#query` results and honour `query_flags`, except for floating-point values as described below.
+`Time` and `DateTime` parameters are converted to UTC before binding, or to the local time zone when
+`QUERY_FLAGS_LOCAL_TIMEZONE` is set. `Date` parameters are unchanged.
+
+`prepare` raises unless the server supports `CLIENT_DEPRECATE_EOF`. For a `CALL`, only the first result set
+is returned; subsequent result sets are discarded.
+
+With casting enabled, `DOUBLE` results preserve the full precision sent by the server and `FLOAT` results
+are rounded to six significant digits. Fixed-scale columns and expressions (such as `DOUBLE(M,D)` and
+`col_a / col_b`) therefore return full precision, rather than the value truncated to `D` decimals by
+`Trilogy#query`. A `FLOAT(M,D)` with more than six significant digits is rounded to six, where
+`query` may show float noise (for example, `87723.2` versus `87723.20312`).
+
+With casting disabled, Trilogy formats `DOUBLE` with the shortest of `%.15g`, `%.16g` and `%.17g` that
+round-trips to the original double, and `FLOAT` with `%.6g`. Notation and trailing zeros may differ from
+the server's text protocol (`"1e-05"` versus `"0.00001"`, or `"56.78"` versus `"56.780"`), but each
+string parses to the same number as with casting enabled. Non-finite values are returned as Ruby floats
+with casting enabled, and as `"0"` with casting disabled.
+
+A statement belongs to the connection that prepared it and uses that connection's lock. Consume unread result sets
+with `next_result` or `abandon_results!` before starting another command. You can still call `Trilogy::Statement#close`
+while results are pending: the statement is closed locally immediately, and its server-side close is queued until
+the next command. Garbage-collected statements are queued the same way. Sending these closes needs no extra round trip.
+`Statement#close` returns `nil` even when the connection is broken.
+Closing the connection releases all its statements on the server, and `Trilogy::Statement#closed?` returns true.
+
 ## Building
 You should use the rake commands to build/install/release the gem
 For instance:

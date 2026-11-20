@@ -2,12 +2,17 @@
 #include <ruby/encoding.h>
 #include <time.h>
 #include <limits.h>
+#include <float.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 #include "trilogy-ruby.h"
 
 #define CAST_STACK_SIZE 64
 
 static ID id_BigDecimal, id_Integer, id_new, id_local;
+static VALUE cDate;
 
 static const char *ruby_encoding_name_map[] = {
     [TRILOGY_ENCODING_ARMSCII8] = NULL,
@@ -336,7 +341,7 @@ rb_trilogy_cast_value(const trilogy_value_t *value, const struct column_info *co
             if (day < 0)
                 return Qnil;
 
-            VALUE Date = rb_const_get(rb_cObject, rb_intern("Date"));
+
 
             if (year == 0 && month == 0 && day == 0) {
                 return Qnil;
@@ -346,7 +351,7 @@ rb_trilogy_cast_value(const trilogy_value_t *value, const struct column_info *co
                 rb_raise(Trilogy_CastError, "Invalid date: %.*s", (int)value->data_len, (char *)value->data);
             }
 
-            return rb_funcall(Date, id_new, 3, INT2NUM(year), INT2NUM(month), INT2NUM(day));
+            return rb_funcall(cDate, id_new, 3, INT2NUM(year), INT2NUM(month), INT2NUM(day));
         }
         case TRILOGY_TYPE_TIME: {
             const char *p = (const char *)value->data;
@@ -390,10 +395,246 @@ rb_trilogy_cast_value(const trilogy_value_t *value, const struct column_info *co
     return rb_enc_str_new(value->data, value->data_len, encoding_for_charset(column->charset));
 }
 
+// Binary protocol results honour the same casting options as text results.
+// Floating-point values preserve wire precision (six significant digits for FLOAT).
+
+static VALUE binary_value_to_str(const char *buf, int len, const struct column_info *column)
+{
+    if (len < 0 || len >= CAST_STACK_SIZE) {
+        rb_raise(Trilogy_CastError, "Unable to format binary protocol value");
+    }
+    return rb_enc_str_new(buf, len, encoding_for_charset(column->charset));
+}
+
+static int binary_fraction_digits(const struct column_info *column)
+{
+    if (column->decimals > 0 && column->decimals <= 6) {
+        return column->decimals;
+    }
+    return 0;
+}
+
+static int format_binary_fraction(char *buf, size_t len, uint32_t micro_seconds, int digits)
+{
+    if (digits == 0) {
+        return 0;
+    }
+
+    // MySQL stores microseconds; the column's precision decides how many digits
+    // the text protocol shows.
+    char usec[7];
+    snprintf(usec, sizeof(usec), "%06u", (unsigned)(micro_seconds % 1000000));
+    return snprintf(buf, len, ".%.*s", digits, usec);
+}
+
+// FLOAT uses six significant digits. DOUBLE uses the first of 15, 16 or
+// 17 significant digits that round-trips to the server's binary value.
+static int format_binary_float(char *buf, size_t capacity, double number, bool single)
+{
+    int len = 0;
+    for (int precision = single ? FLT_DIG : DBL_DIG; precision <= 17; precision++) {
+        len = snprintf(buf, capacity, "%.*g", precision, number);
+        if (len < 0 || (size_t)len >= capacity) {
+            rb_raise(Trilogy_CastError, "Unable to format binary protocol float");
+        }
+        if (single || rb_cstr_to_dbl(buf, 0) == number) {
+            break;
+        }
+    }
+    return len;
+}
+
+static VALUE binary_float_to_text(const trilogy_binary_value_t *value, const struct column_info *column)
+{
+    double number = value->type == TRILOGY_TYPE_FLOAT ? (double)value->as.flt : value->as.dbl;
+    if (!isfinite(number)) {
+        return rb_enc_str_new_cstr("0", encoding_for_charset(column->charset));
+    }
+    char buf[32];
+    int len = format_binary_float(buf, sizeof(buf), number, value->type == TRILOGY_TYPE_FLOAT);
+    return binary_value_to_str(buf, len, column);
+}
+
+// Formats binary values as strings when casting is disabled. Floating-point
+// formatting is local and need not match the server\'s notation or decimal scale.
+static VALUE binary_value_to_text(const trilogy_binary_value_t *value, const struct column_info *column)
+{
+    char buf[CAST_STACK_SIZE];
+    int len;
+
+    switch (value->type) {
+    case TRILOGY_TYPE_TINY:
+        len = value->is_unsigned ? snprintf(buf, sizeof(buf), "%u", (unsigned)value->as.uint8)
+                                 : snprintf(buf, sizeof(buf), "%d", (int)value->as.int8);
+        return binary_value_to_str(buf, len, column);
+    case TRILOGY_TYPE_SHORT:
+        len = value->is_unsigned ? snprintf(buf, sizeof(buf), "%u", (unsigned)value->as.uint16)
+                                 : snprintf(buf, sizeof(buf), "%d", (int)value->as.int16);
+        return binary_value_to_str(buf, len, column);
+    case TRILOGY_TYPE_LONG:
+    case TRILOGY_TYPE_INT24:
+        len = value->is_unsigned ? snprintf(buf, sizeof(buf), "%u", (unsigned)value->as.uint32)
+                                 : snprintf(buf, sizeof(buf), "%d", (int)value->as.int32);
+        return binary_value_to_str(buf, len, column);
+    case TRILOGY_TYPE_LONGLONG:
+        len = value->is_unsigned ? snprintf(buf, sizeof(buf), "%llu", (unsigned long long)value->as.uint64)
+                                 : snprintf(buf, sizeof(buf), "%lld", (long long)value->as.int64);
+        return binary_value_to_str(buf, len, column);
+    case TRILOGY_TYPE_YEAR:
+        len = snprintf(buf, sizeof(buf), "%04u", (unsigned)value->as.year);
+        return binary_value_to_str(buf, len, column);
+    case TRILOGY_TYPE_FLOAT:
+    case TRILOGY_TYPE_DOUBLE:
+        return binary_float_to_text(value, column);
+    case TRILOGY_TYPE_DATE:
+        len = snprintf(buf, sizeof(buf), "%04u-%02u-%02u", (unsigned)value->as.date.year,
+                       (unsigned)value->as.date.month, (unsigned)value->as.date.day);
+        return binary_value_to_str(buf, len, column);
+    case TRILOGY_TYPE_DATETIME:
+    case TRILOGY_TYPE_TIMESTAMP:
+        len = snprintf(buf, sizeof(buf), "%04u-%02u-%02u %02u:%02u:%02u", (unsigned)value->as.date.year,
+                       (unsigned)value->as.date.month, (unsigned)value->as.date.day,
+                       (unsigned)value->as.date.datetime.hour, (unsigned)value->as.date.datetime.minute,
+                       (unsigned)value->as.date.datetime.second);
+        if (len > 0 && (size_t)len < sizeof(buf)) {
+            len += format_binary_fraction(buf + len, sizeof(buf) - len, value->as.date.datetime.micro_seconds,
+                                          binary_fraction_digits(column));
+        }
+        return binary_value_to_str(buf, len, column);
+    case TRILOGY_TYPE_TIME: {
+        unsigned long long hours = (unsigned long long)value->as.time.days * 24 + value->as.time.hour;
+        len = snprintf(buf, sizeof(buf), "%s%02llu:%02u:%02u", value->as.time.is_negative ? "-" : "", hours,
+                       (unsigned)value->as.time.minute, (unsigned)value->as.time.second);
+        if (len > 0 && (size_t)len < sizeof(buf)) {
+            len += format_binary_fraction(buf + len, sizeof(buf) - len, value->as.time.micro_seconds,
+                                          binary_fraction_digits(column));
+        }
+        return binary_value_to_str(buf, len, column);
+    }
+    default:
+        return rb_enc_str_new(value->as.str.data, value->as.str.len, encoding_for_charset(column->charset));
+    }
+}
+
+VALUE
+rb_trilogy_cast_binary_value(const trilogy_binary_value_t *value, const struct column_info *column,
+                             const struct rb_trilogy_cast_options *options)
+{
+    if (value->is_null) {
+        return Qnil;
+    }
+
+    uint32_t usec = 0;
+    if (value->type == TRILOGY_TYPE_DATETIME || value->type == TRILOGY_TYPE_TIMESTAMP) {
+        usec = value->as.date.datetime.micro_seconds;
+    } else if (value->type == TRILOGY_TYPE_TIME) {
+        usec = value->as.time.micro_seconds;
+    }
+    if (usec > 999999) {
+        rb_raise(Trilogy_CastError, "Invalid microseconds: %u", (unsigned)usec);
+    }
+
+    if (!options->cast) {
+        return binary_value_to_text(value, column);
+    }
+
+    switch (value->type) {
+    case TRILOGY_TYPE_BIT: {
+        if (options->cast_booleans && column->len == 1 && value->as.str.len > 0) {
+            return *(const char *)value->as.str.data == 1 ? Qtrue : Qfalse;
+        }
+        break;
+    }
+    case TRILOGY_TYPE_TINY: {
+        if (options->cast_booleans && column->len == 1) {
+            return value->as.uint8 != 0 ? Qtrue : Qfalse;
+        }
+        return value->is_unsigned ? UINT2NUM(value->as.uint8) : INT2NUM(value->as.int8);
+    }
+    case TRILOGY_TYPE_SHORT:
+        return value->is_unsigned ? UINT2NUM(value->as.uint16) : INT2NUM(value->as.int16);
+    case TRILOGY_TYPE_LONG:
+    case TRILOGY_TYPE_INT24:
+        return value->is_unsigned ? UINT2NUM(value->as.uint32) : INT2NUM(value->as.int32);
+    case TRILOGY_TYPE_LONGLONG:
+        return value->is_unsigned ? ULL2NUM(value->as.uint64) : LL2NUM(value->as.int64);
+    case TRILOGY_TYPE_YEAR:
+        return UINT2NUM(value->as.year);
+    case TRILOGY_TYPE_DECIMAL:
+    case TRILOGY_TYPE_NEWDECIMAL: {
+        VALUE str = rb_str_new(value->as.str.data, value->as.str.len);
+        if (column->decimals == 0 && !options->cast_decimals_to_bigdecimals) {
+            return rb_funcall(rb_mKernel, id_Integer, 1, str);
+        } else {
+            return rb_funcall(rb_mKernel, id_BigDecimal, 1, str);
+        }
+    }
+    case TRILOGY_TYPE_DOUBLE:
+        return rb_float_new(value->as.dbl);
+    case TRILOGY_TYPE_FLOAT: {
+        double number = value->as.flt;
+        if (isfinite(number)) {
+            char buf[32];
+            format_binary_float(buf, sizeof(buf), number, true);
+            number = rb_cstr_to_dbl(buf, 0);
+        }
+        return rb_float_new(number);
+    }
+    case TRILOGY_TYPE_TIMESTAMP:
+    case TRILOGY_TYPE_DATETIME: {
+        int year = value->as.date.year, month = value->as.date.month, day = value->as.date.day;
+        int hour = value->as.date.datetime.hour, min = value->as.date.datetime.minute,
+            sec = value->as.date.datetime.second;
+        int usec = (int)value->as.date.datetime.micro_seconds;
+
+        if (year == 0 && month == 0 && day == 0 && hour == 0 && min == 0 && sec == 0) {
+            return Qnil;
+        }
+
+        if (month < 1 || day < 1) {
+            rb_raise(Trilogy_CastError, "Invalid date: %04d-%02d-%02d %02d:%02d:%02d", year, month, day, hour, min,
+                     sec);
+        }
+
+        return trilogy_make_time(year, month, day, hour, min, sec, usec, options->database_local_time);
+    }
+    case TRILOGY_TYPE_DATE: {
+        int year = value->as.date.year, month = value->as.date.month, day = value->as.date.day;
+
+        if (year == 0 && month == 0 && day == 0) {
+            return Qnil;
+        }
+
+        if (month < 1 || day < 1) {
+            rb_raise(Trilogy_CastError, "Invalid date: %04d-%02d-%02d", year, month, day);
+        }
+
+        return rb_funcall(cDate, id_new, 3, INT2NUM(year), INT2NUM(month), INT2NUM(day));
+    }
+    case TRILOGY_TYPE_TIME: {
+        // The text protocol cast only understands "HH:MM:SS[.FFFFFF]", so negative
+        // values and values of 100 hours or more are nil there. Match that.
+        unsigned long long hours = (unsigned long long)value->as.time.days * 24 + value->as.time.hour;
+        if (value->as.time.is_negative || hours > 99) {
+            return Qnil;
+        }
+
+        return trilogy_make_time(2000, 1, 1, (int)hours, value->as.time.minute, value->as.time.second,
+                                 (int)value->as.time.micro_seconds, options->database_local_time);
+    }
+    default:
+        break;
+    }
+
+    return rb_enc_str_new(value->as.str.data, value->as.str.len, encoding_for_charset(column->charset));
+}
+
 void rb_trilogy_cast_init(void)
 {
     rb_require("bigdecimal");
     rb_require("date");
+    cDate = rb_const_get(rb_cObject, rb_intern("Date"));
+    rb_global_variable(&cDate);
 
     id_BigDecimal = rb_intern("BigDecimal");
     id_Integer = rb_intern("Integer");

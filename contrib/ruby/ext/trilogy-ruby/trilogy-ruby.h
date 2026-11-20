@@ -36,6 +36,10 @@ VALUE
 rb_trilogy_cast_value(const trilogy_value_t *value, const struct column_info *column,
                       const struct rb_trilogy_cast_options *options);
 
+VALUE
+rb_trilogy_cast_binary_value(const trilogy_binary_value_t *value, const struct column_info *column,
+                             const struct rb_trilogy_cast_options *options);
+
 void rb_trilogy_cast_init(void);
 
 #endif

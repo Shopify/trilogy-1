@@ -157,20 +157,108 @@ static bool buffer_checkin(trilogy_buffer_t *buffer)
 VALUE Trilogy_CastError;
 static VALUE Trilogy_BaseConnectionError, Trilogy_ProtocolError, Trilogy_SSLError, Trilogy_QueryError,
     Trilogy_ConnectionClosedError,
-    Trilogy_TimeoutError, Trilogy_SyscallError, Trilogy_Result, Trilogy_EOFError, Trilogy_AuthPluginError;
+    Trilogy_TimeoutError, Trilogy_SyscallError, Trilogy_Result, Trilogy_EOFError, Trilogy_AuthPluginError,
+    Trilogy_Statement, cDate, cDateTime, cBigDecimal;
 
 static ID id_socket, id_host, id_port, id_username, id_password, id_found_rows, id_connect_timeout, id_read_timeout,
     id_write_timeout, id_keepalive_enabled, id_keepalive_idle, id_keepalive_interval, id_keepalive_count,
     id_password, id_database, id_enable_cleartext_plugin,
     id_ssl_ca, id_ssl_capath, id_ssl_cert, id_ssl_cipher, id_ssl_crl, id_ssl_crlpath, id_ssl_key,
     id_ssl_mode, id_tls_ciphersuites, id_tls_min_version, id_tls_max_version, id_multi_statement, id_multi_result,
-    id_from_code, id_from_errno, id_max_allowed_packet;
+    id_from_code, id_from_errno, id_max_allowed_packet, id_year, id_month, id_day, id_hour, id_min,
+    id_sec, id_usec, id_to_s;
+
+/* Prepared statement lifetime
+ * ==========================
+ *
+ * A prepared statement lives in the server session of the connection that
+ * prepared it, so closing one means sending COM_STMT_CLOSE over that
+ * connection. Ruby frees unreachable objects in no particular order, and a
+ * dfree callback must never do socket I/O (the connection may be in the middle
+ * of another command, and waiting on the socket during a GC sweep isn't safe).
+ *
+ * So the connection and its statements share a small closer record, allocated
+ * with plain malloc and reference counted, that lives until the last of them is
+ * freed. When a Trilogy::Statement that was never closed is garbage collected,
+ * its id is queued on the closer. The connection sends the queued
+ * COM_STMT_CLOSE packets before its next command. The server never replies to
+ * COM_STMT_CLOSE, so this costs no extra round trip.
+ *
+ * When the connection is closed, discarded or freed it marks the closer as
+ * detached and drops the queue: the server releases every statement of a
+ * session when the session ends.
+ */
+struct trilogy_stmt_closer {
+    size_t refcount;
+    bool conn_alive;
+    size_t len;
+    size_t capa;
+    uint32_t *ids;
+};
+
+static struct trilogy_stmt_closer *stmt_closer_new(void)
+{
+    struct trilogy_stmt_closer *closer = malloc(sizeof(struct trilogy_stmt_closer));
+    if (closer == NULL) {
+        rb_memerror();
+    }
+
+    closer->refcount = 1;
+    closer->conn_alive = true;
+    closer->len = 0;
+    closer->capa = 0;
+    closer->ids = NULL;
+    return closer;
+}
+
+// May run inside a GC sweep: plain free(), no Ruby API calls.
+static void stmt_closer_release(struct trilogy_stmt_closer *closer)
+{
+    if (--closer->refcount == 0) {
+        free(closer->ids);
+        free(closer);
+    }
+}
+
+// May run inside a GC sweep (statement dfree). It must not allocate through Ruby
+// (xmalloc can trigger a GC, which aborts with "[BUG] Cannot malloc during GC")
+// or call back into the VM, so it uses plain realloc().
+static bool stmt_closer_enqueue(struct trilogy_stmt_closer *closer, uint32_t stmt_id)
+{
+    if (!closer->conn_alive) {
+        return true;
+    }
+
+    if (closer->len == closer->capa) {
+        size_t capa = closer->capa ? closer->capa * 2 : 8;
+        uint32_t *ids = realloc(closer->ids, capa * sizeof(uint32_t));
+        if (ids == NULL) {
+            // The finalizer can't raise; an explicit close can report this failure.
+            return false;
+        }
+        closer->ids = ids;
+        closer->capa = capa;
+    }
+
+    closer->ids[closer->len++] = stmt_id;
+    return true;
+}
+
+struct trilogy_stmt_ctx {
+    VALUE connection;
+    struct trilogy_stmt_closer *closer;
+    trilogy_stmt_t stmt;
+    bool closed;
+    uint64_t affected_rows;
+    uint64_t last_insert_id;
+};
 
 struct trilogy_ctx {
     trilogy_conn_t conn;
     rb_encoding *encoding;
     unsigned int query_flags;
     char server_version[TRILOGY_SERVER_VERSION_SIZE + 1];
+    struct trilogy_stmt_closer *stmt_closer;
 };
 
 static void rb_trilogy_acquire_buffer(struct trilogy_ctx *ctx)
@@ -187,10 +275,24 @@ static void rb_trilogy_release_buffer(struct trilogy_ctx *ctx)
     }
 }
 
+// Called when the connection goes away (close, discard!, or GC). Statements that
+// outlive it see conn_alive == false and stop queueing closes.
+static void stmt_closer_detach(struct trilogy_ctx *ctx)
+{
+    struct trilogy_stmt_closer *closer = ctx->stmt_closer;
+    if (closer != NULL) {
+        ctx->stmt_closer = NULL;
+        closer->conn_alive = false;
+        closer->len = 0;
+        stmt_closer_release(closer);
+    }
+}
+
 static void free_trilogy(void *ptr)
 {
     struct trilogy_ctx *ctx = ptr;
 
+    stmt_closer_detach(ctx);
     trilogy_free(&ctx->conn);
     xfree(ptr);
 }
@@ -202,6 +304,9 @@ static size_t trilogy_memsize(const void *ptr) {
         memsize += sizeof(trilogy_sock_t);
     }
     memsize += ctx->conn.packet_buffer.cap;
+    if (ctx->stmt_closer != NULL) {
+        memsize += sizeof(struct trilogy_stmt_closer) + ctx->stmt_closer->capa * sizeof(uint32_t);
+    }
     return memsize;
 }
 
@@ -376,6 +481,98 @@ static int flush_writes(struct trilogy_ctx *ctx)
             return rc;
         }
     }
+}
+
+// The caller owns the connection buffer. Never raise on a protocol/socket error.
+static int drain_statement_closes(struct trilogy_ctx *ctx)
+{
+    struct trilogy_stmt_closer *closer = ctx->stmt_closer;
+    if (closer == NULL) {
+        return TRILOGY_OK;
+    }
+
+    while (closer->len > 0) {
+        // Pop before sending: waiting on the socket can let the GC run, and a
+        // statement freed then appends to this same queue.
+        trilogy_stmt_t stmt = {0};
+        stmt.id = closer->ids[--closer->len];
+
+        int rc = trilogy_stmt_close(&ctx->conn, &stmt);
+        if (rc != TRILOGY_OK) {
+            return rc;
+        }
+    }
+    return TRILOGY_OK;
+}
+
+// next_result and abandon_results! continue the previous response and must not flush closes.
+static void start_command(struct trilogy_ctx *ctx)
+{
+    if (ctx->conn.server_status & TRILOGY_SERVER_STATUS_MORE_RESULTS_EXISTS) {
+        rb_raise(Trilogy_QueryError, "Unread results: call next_result or abandon_results! before starting a new command");
+    }
+
+    rb_trilogy_acquire_buffer(ctx);
+    int rc = drain_statement_closes(ctx);
+    if (rc != TRILOGY_OK) {
+        handle_trilogy_error(ctx, rc, "trilogy_stmt_close");
+    }
+}
+
+static void mark_trilogy_stmt(void *ptr)
+{
+    struct trilogy_stmt_ctx *stmt_ctx = ptr;
+    rb_gc_mark_movable(stmt_ctx->connection);
+}
+
+static void compact_trilogy_stmt(void *ptr)
+{
+    struct trilogy_stmt_ctx *stmt_ctx = ptr;
+    stmt_ctx->connection = rb_gc_location(stmt_ctx->connection);
+}
+
+// Runs inside a GC sweep: no socket I/O and no Ruby API calls, see
+// stmt_closer_enqueue.
+static void free_trilogy_stmt(void *ptr)
+{
+    struct trilogy_stmt_ctx *stmt_ctx = ptr;
+
+    if (stmt_ctx->closer != NULL) {
+        if (!stmt_ctx->closed) {
+            stmt_closer_enqueue(stmt_ctx->closer, stmt_ctx->stmt.id);
+        }
+        stmt_closer_release(stmt_ctx->closer);
+    }
+
+    xfree(ptr);
+}
+
+static size_t trilogy_stmt_memsize(const void *ptr)
+{
+    return sizeof(struct trilogy_stmt_ctx);
+}
+
+static const rb_data_type_t trilogy_stmt_data_type = {
+    .wrap_struct_name = "trilogy/statement",
+    .function = {
+        .dmark = mark_trilogy_stmt,
+        .dfree = free_trilogy_stmt,
+        .dsize = trilogy_stmt_memsize,
+        .dcompact = compact_trilogy_stmt,
+    },
+    .flags = RUBY_TYPED_FREE_IMMEDIATELY | RUBY_TYPED_WB_PROTECTED
+};
+
+static struct trilogy_stmt_ctx *get_stmt_ctx(VALUE obj)
+{
+    struct trilogy_stmt_ctx *stmt_ctx;
+    TypedData_Get_Struct(obj, struct trilogy_stmt_ctx, &trilogy_stmt_data_type, stmt_ctx);
+    return stmt_ctx;
+}
+
+static bool trilogy_stmt_closed_p(struct trilogy_stmt_ctx *stmt_ctx)
+{
+    return stmt_ctx->closed || stmt_ctx->closer == NULL || !stmt_ctx->closer->conn_alive;
 }
 
 static struct timeval double_to_timeval(double secs)
@@ -814,7 +1011,7 @@ static VALUE rb_trilogy_change_db(VALUE self, VALUE database)
     StringValue(database);
     database = rb_str_new_frozen(database);
 
-    rb_trilogy_acquire_buffer(ctx);
+    start_command(ctx);
 
     int rc = trilogy_change_db_send(&ctx->conn, RSTRING_PTR(database), RSTRING_LEN(database));
 
@@ -853,7 +1050,7 @@ static VALUE rb_trilogy_set_server_option(VALUE self, VALUE option)
 {
     struct trilogy_ctx *ctx = get_open_ctx(self);
 
-    rb_trilogy_acquire_buffer(ctx);
+    start_command(ctx);
 
     int rc = trilogy_set_option_send(&ctx->conn, NUM2INT(option));
 
@@ -900,6 +1097,7 @@ static void load_query_options(unsigned int query_flags, struct rb_trilogy_cast_
 struct read_query_response_state {
     struct rb_trilogy_cast_options *cast_options;
     struct trilogy_ctx *ctx;
+    struct trilogy_stmt_ctx *stmt_ctx; // NULL for text protocol queries
 
     // Error state for tracking
     const char *msg;
@@ -927,6 +1125,53 @@ static VALUE read_query_error(struct read_query_response_state *args, int rc, co
     args->rc = rc;
     args->msg = msg;
     return Qundef;
+}
+
+static VALUE intern_column_name(const trilogy_column_t *column, rb_encoding *encoding)
+{
+#ifdef HAVE_RB_ENC_INTERNED_STR
+    return rb_enc_interned_str(column->name, column->name_len, encoding);
+#else
+    VALUE name = rb_enc_str_new(column->name, column->name_len, encoding);
+    return rb_obj_freeze(name);
+#endif
+}
+
+static struct column_info column_info_from(const trilogy_column_t *column)
+{
+    return (struct column_info){
+        .type = column->type,
+        .flags = column->flags,
+        .len = column->len,
+        .charset = column->charset,
+        .decimals = column->decimals,
+    };
+}
+
+static void append_result_row(VALUE rows, const VALUE *values, uint64_t column_count, bool flatten)
+{
+    if (flatten) {
+        rb_ary_cat(rows, values, column_count);
+    } else {
+        rb_ary_push(rows, rb_ary_new_from_values(column_count, values));
+    }
+}
+
+static VALUE new_result(struct trilogy_ctx *ctx, VALUE column_names, VALUE rows, double query_time,
+                        VALUE affected_rows, VALUE last_insert_id)
+{
+    return rb_class_new_instance(
+        6,
+        (VALUE []){
+            column_names,
+            rows,
+            DBL2NUM(query_time),
+            (ctx->conn.server_status & TRILOGY_SERVER_STATUS_IN_TRANS) ? Qtrue : Qfalse,
+            affected_rows,
+            last_insert_id,
+        },
+        Trilogy_Result
+    );
 }
 
 static VALUE read_query_response(VALUE vargs)
@@ -982,35 +1227,13 @@ static VALUE read_query_response(VALUE vargs)
         for (uint64_t i = 0; i < column_count; i++) {
             trilogy_column_t column;
 
-            while (1) {
-                rc = trilogy_read_column(&ctx->conn, &column);
-
-                if (rc == TRILOGY_OK) {
-                    break;
-                }
-
-                if (rc != TRILOGY_AGAIN) {
-                    return read_query_error(args, rc, "trilogy_read_column");
-                }
-
-                rc = trilogy_sock_wait_read(ctx->conn.socket);
-                if (rc != TRILOGY_OK) {
-                    return read_query_error(args, rc, "trilogy_read_column");
-                }
+            rc = trilogy_read_full_column(&ctx->conn, &column);
+            if (rc != TRILOGY_OK) {
+                return read_query_error(args, rc, "trilogy_read_column");
             }
 
-    #ifdef HAVE_RB_ENC_INTERNED_STR
-            row_ruby_values[i] = rb_enc_interned_str(column.name, column.name_len, ctx->encoding);
-    #else
-            row_ruby_values[i] = rb_enc_str_new(column.name, column.name_len, ctx->encoding);
-            OBJ_FREEZE(row_ruby_values[i]);
-    #endif
-
-            column_info[i].type = column.type;
-            column_info[i].flags = column.flags;
-            column_info[i].len = column.len;
-            column_info[i].charset = column.charset;
-            column_info[i].decimals = column.decimals;
+            row_ruby_values[i] = intern_column_name(&column, ctx->encoding);
+            column_info[i] = column_info_from(&column);
         }
 
         column_names = rb_ary_new_from_values(column_count, row_ruby_values);
@@ -1019,15 +1242,7 @@ static VALUE read_query_response(VALUE vargs)
         trilogy_value_t *row_trilogy_values = ALLOCV_N(trilogy_value_t, rb_trilogy_values, column_count);
 
         while (1) {
-            int rc = trilogy_read_row(&ctx->conn, row_trilogy_values);
-
-            if (rc == TRILOGY_AGAIN) {
-                rc = trilogy_sock_wait_read(ctx->conn.socket);
-                if (rc != TRILOGY_OK) {
-                    return read_query_error(args, rc, "trilogy_read_row");
-                }
-                continue;
-            }
+            int rc = trilogy_read_full_row(&ctx->conn, row_trilogy_values);
 
             if (rc == TRILOGY_EOF) {
                 break;
@@ -1041,11 +1256,7 @@ static VALUE read_query_response(VALUE vargs)
                 row_ruby_values[i] = rb_trilogy_cast_value(row_trilogy_values + i, column_info + i, args->cast_options);
             }
 
-            if (args->cast_options->flatten_rows) {
-                rb_ary_cat(rows, row_ruby_values, column_count);
-            } else {
-                rb_ary_push(rows, rb_ary_new_from_values(column_count, row_ruby_values));
-            }
+            append_result_row(rows, row_ruby_values, column_count, args->cast_options->flatten_rows);
         }
 
         ALLOCV_END(rb_column_info);
@@ -1053,21 +1264,13 @@ static VALUE read_query_response(VALUE vargs)
         ALLOCV_END(rb_ruby_values);
     }
 
-    return rb_class_new_instance(
-        6,
-        (VALUE []){
-            column_names,
-            rows,
-            DBL2NUM(query_time),
-            (ctx->conn.server_status & TRILOGY_SERVER_STATUS_IN_TRANS) ? Qtrue : Qfalse,
-            affected_rows,
-            last_insert_id,
-        },
-        Trilogy_Result
-    );
+    return new_result(ctx, column_names, rows, query_time, affected_rows, last_insert_id);
 }
 
-static VALUE execute_read_query_response(struct trilogy_ctx *ctx)
+// Both protocols share the exception boundary and buffer ownership rules.
+// Text queries leave additional results for next_result; statements drain them.
+static VALUE execute_read_response(struct trilogy_ctx *ctx, VALUE (*read_response)(VALUE),
+                                   struct trilogy_stmt_ctx *stmt_ctx)
 {
     struct rb_trilogy_cast_options cast_options;
     load_query_options(ctx->query_flags, &cast_options);
@@ -1075,12 +1278,13 @@ static VALUE execute_read_query_response(struct trilogy_ctx *ctx)
     struct read_query_response_state args = {
         .cast_options = &cast_options,
         .ctx = ctx,
+        .stmt_ctx = stmt_ctx,
         .rc = TRILOGY_OK,
         .msg = NULL,
     };
 
     int state = 0;
-    VALUE result = rb_protect(read_query_response, (VALUE)&args, &state);
+    VALUE result = rb_protect(read_response, (VALUE)&args, &state);
 
     // If we have seen an unexpected exception, jump to it so it gets raised.
     if (state) {
@@ -1110,7 +1314,7 @@ static VALUE rb_trilogy_next_result(VALUE self)
         return Qnil;
     }
 
-    return execute_read_query_response(ctx);
+    return execute_read_response(ctx, read_query_response, NULL);
 }
 
 static VALUE rb_trilogy_more_results_exist(VALUE self)
@@ -1156,7 +1360,7 @@ static VALUE rb_trilogy_query(VALUE self, VALUE query)
     StringValue(query);
     query = rb_str_new_frozen(query);
 
-    rb_trilogy_acquire_buffer(ctx);
+    start_command(ctx);
 
     int rc = trilogy_query_send(&ctx->conn, RSTRING_PTR(query), RSTRING_LEN(query));
 
@@ -1169,14 +1373,459 @@ static VALUE rb_trilogy_query(VALUE self, VALUE query)
     }
 
     RB_GC_GUARD(query);
-    return execute_read_query_response(ctx);
+    return execute_read_response(ctx, read_query_response, NULL);
 }
+
+/* Prepared statements
+ * ===================
+ */
+
+static VALUE rb_trilogy_prepare(VALUE self, VALUE query)
+{
+    struct trilogy_ctx *ctx = get_open_ctx(self);
+
+    StringValue(query);
+    query = rb_str_new_frozen(query);
+
+    // The C prepared statement API doesn't skip the EOF packets that older
+    // servers send after column definitions.
+    if (!(ctx->conn.capabilities & TRILOGY_CAPABILITIES_DEPRECATE_EOF)) {
+        rb_raise(Trilogy_QueryError, "prepared statements require a server that supports CLIENT_DEPRECATE_EOF");
+    }
+
+    if (ctx->stmt_closer == NULL) {
+        ctx->stmt_closer = stmt_closer_new();
+    }
+
+    struct trilogy_stmt_ctx *stmt_ctx;
+    VALUE rb_stmt = TypedData_Make_Struct(Trilogy_Statement, struct trilogy_stmt_ctx, &trilogy_stmt_data_type, stmt_ctx);
+    RB_OBJ_WRITE(rb_stmt, &stmt_ctx->connection, self);
+
+    start_command(ctx);
+
+    trilogy_stmt_t stmt;
+    int rc = trilogy_stmt_prepare(&ctx->conn, RSTRING_PTR(query), RSTRING_LEN(query), &stmt);
+    if (rc != TRILOGY_OK) {
+        handle_trilogy_error(ctx, rc, "trilogy_stmt_prepare");
+    }
+
+    // The statement now exists on the server, so from here on it gets closed
+    // either explicitly or when it is garbage collected.
+    stmt_ctx->stmt = stmt;
+    stmt_ctx->closer = ctx->stmt_closer;
+    stmt_ctx->closer->refcount++;
+
+    // Parameter and column definitions follow. Every execute response repeats
+    // the column definitions, so there's nothing to keep from them here.
+    uint32_t definitions = (uint32_t)stmt.parameter_count + (uint32_t)stmt.column_count;
+    for (uint32_t i = 0; i < definitions; i++) {
+        trilogy_column_t column;
+        rc = trilogy_read_full_column(&ctx->conn, &column);
+        if (rc != TRILOGY_OK) {
+            handle_trilogy_error(ctx, rc, "trilogy_read_column");
+        }
+    }
+
+    rb_trilogy_release_buffer(ctx);
+    RB_GC_GUARD(query);
+
+    return rb_stmt;
+}
+
+// The bind value points into the string's buffer, so the string is stored in
+// *pin first. See rb_trilogy_stmt_execute.
+static void stmt_bind_string(struct trilogy_ctx *ctx, VALUE str, trilogy_binary_value_t *out, volatile VALUE *pin)
+{
+    rb_encoding *str_enc = rb_enc_get(str);
+
+    // Like Trilogy#escape: convert to the connection encoding, but send binary
+    // and ASCII-only strings as they are.
+    if (str_enc != ctx->encoding && str_enc != rb_ascii8bit_encoding() &&
+        !(rb_enc_asciicompat(ctx->encoding) && rb_enc_str_asciionly_p(str))) {
+        str = rb_str_encode(str, rb_enc_from_encoding(ctx->encoding), 0, Qnil);
+    } else {
+        str = rb_str_new_frozen(str);
+    }
+
+    *pin = str;
+
+    out->type = TRILOGY_TYPE_VAR_STRING;
+    out->as.str.data = RSTRING_PTR(str);
+    out->as.str.len = RSTRING_LEN(str);
+}
+
+static uint16_t stmt_bind_year(VALUE value)
+{
+    int year = NUM2INT(rb_funcall(value, id_year, 0));
+    if (year < 0 || year > 9999) {
+        rb_raise(rb_eRangeError, "year %d is outside the MySQL year range (0..9999)", year);
+    }
+    return (uint16_t)year;
+}
+
+static void stmt_bind_value(struct trilogy_ctx *ctx, VALUE value, trilogy_binary_value_t *out, volatile VALUE *pin)
+{
+    memset(out, 0, sizeof(trilogy_binary_value_t));
+
+    switch (TYPE(value)) {
+    case T_NIL:
+        out->is_null = true;
+        out->type = TRILOGY_TYPE_NULL;
+        return;
+    case T_TRUE:
+    case T_FALSE:
+        out->type = TRILOGY_TYPE_TINY;
+        out->as.uint8 = value == Qtrue ? 1 : 0;
+        return;
+    case T_FIXNUM:
+        out->type = TRILOGY_TYPE_LONGLONG;
+        out->as.int64 = NUM2LL(value);
+        return;
+    case T_BIGNUM:
+        out->type = TRILOGY_TYPE_LONGLONG;
+        if (FIX2INT(rb_big_cmp(value, LL2NUM(LLONG_MAX))) <= 0) {
+            out->as.int64 = NUM2LL(value); // raises RangeError below LLONG_MIN
+        } else {
+            out->is_unsigned = true;
+            out->as.uint64 = NUM2ULL(value); // raises RangeError above ULLONG_MAX
+        }
+        return;
+    case T_FLOAT:
+        out->type = TRILOGY_TYPE_DOUBLE;
+        out->as.dbl = RFLOAT_VALUE(value);
+        return;
+    case T_STRING:
+        stmt_bind_string(ctx, value, out, pin);
+        return;
+    default:
+        break;
+    }
+
+    if (rb_obj_is_kind_of(value, cDateTime)) {
+        value = rb_funcall(value, rb_intern("to_time"), 0);
+    }
+    if (rb_obj_is_kind_of(value, rb_cTime)) {
+        value = rb_funcall(value, rb_intern(ctx->query_flags & TRILOGY_FLAGS_LOCAL_TIMEZONE ? "getlocal" : "getutc"), 0);
+        out->type = TRILOGY_TYPE_DATETIME;
+        out->as.date.year = stmt_bind_year(value);
+        out->as.date.month = NUM2UINT(rb_funcall(value, id_month, 0));
+        out->as.date.day = NUM2UINT(rb_funcall(value, id_day, 0));
+        out->as.date.datetime.hour = NUM2UINT(rb_funcall(value, id_hour, 0));
+        out->as.date.datetime.minute = NUM2UINT(rb_funcall(value, id_min, 0));
+        out->as.date.datetime.second = NUM2UINT(rb_funcall(value, id_sec, 0));
+        out->as.date.datetime.micro_seconds = NUM2UINT(rb_funcall(value, id_usec, 0));
+        return;
+    }
+
+    if (rb_obj_is_kind_of(value, cDate)) {
+        out->type = TRILOGY_TYPE_DATE;
+        out->as.date.year = stmt_bind_year(value);
+        out->as.date.month = NUM2UINT(rb_funcall(value, id_month, 0));
+        out->as.date.day = NUM2UINT(rb_funcall(value, id_day, 0));
+        return;
+    }
+
+    if (rb_obj_is_kind_of(value, cBigDecimal)) {
+        VALUE str = rb_funcall(value, id_to_s, 1, rb_str_new_cstr("F"));
+        Check_Type(str, T_STRING);
+        str = rb_str_new_frozen(str);
+        *pin = str;
+        out->type = TRILOGY_TYPE_NEWDECIMAL;
+        out->as.str.data = RSTRING_PTR(str);
+        out->as.str.len = RSTRING_LEN(str);
+        return;
+    }
+
+    VALUE str = rb_check_string_type(value);
+    if (!NIL_P(str)) {
+        stmt_bind_string(ctx, str, out, pin);
+        return;
+    }
+
+    rb_raise(rb_eTypeError, "can't bind %" PRIsVALUE " to a prepared statement parameter", rb_obj_class(value));
+}
+
+static int stmt_recv_result(struct trilogy_ctx *ctx, uint64_t *column_count)
+{
+    *column_count = 0;
+
+    while (1) {
+        int rc = trilogy_stmt_execute_recv(&ctx->conn, column_count);
+
+        if (rc != TRILOGY_AGAIN) {
+            return rc;
+        }
+
+        rc = trilogy_sock_wait_read(ctx->conn.socket);
+        if (rc != TRILOGY_OK) {
+            return rc;
+        }
+    }
+}
+
+// Reads one binary protocol result set. When rows is nil the rows are read and
+// discarded.
+static int read_stmt_result_set(struct read_query_response_state *args, uint64_t column_count,
+                                VALUE *column_names_out, VALUE rows)
+{
+    struct trilogy_ctx *ctx = args->ctx;
+    int rc = TRILOGY_OK;
+
+    if (column_count > UINT16_MAX) {
+        read_query_error(args, TRILOGY_PROTOCOL_VIOLATION, "trilogy_stmt_execute_recv");
+        return TRILOGY_PROTOCOL_VIOLATION;
+    }
+
+    VALUE rb_columns;
+    trilogy_column_packet_t *columns = ALLOCV_N(trilogy_column_packet_t, rb_columns, column_count);
+    VALUE rb_column_info;
+    struct column_info *column_info = ALLOCV_N(struct column_info, rb_column_info, column_count);
+    VALUE rb_ruby_values;
+    VALUE *row_ruby_values = ALLOCV_N(VALUE, rb_ruby_values, column_count);
+    VALUE rb_values;
+    trilogy_binary_value_t *values = ALLOCV_N(trilogy_binary_value_t, rb_values, column_count);
+    memset(values, 0, sizeof(trilogy_binary_value_t) * column_count);
+
+    for (uint64_t i = 0; i < column_count; i++) {
+        rc = trilogy_read_full_column(&ctx->conn, &columns[i]);
+        if (rc != TRILOGY_OK) {
+            read_query_error(args, rc, "trilogy_read_column");
+            goto out;
+        }
+
+        if (column_names_out) {
+            row_ruby_values[i] = intern_column_name(&columns[i], ctx->encoding);
+        }
+        column_info[i] = column_info_from(&columns[i]);
+    }
+
+    if (column_names_out) {
+        *column_names_out = rb_ary_new_from_values(column_count, row_ruby_values);
+    }
+
+    // Rows are decoded with the column count of this response, which can differ
+    // from the one reported at prepare time (e.g. SELECT * after an ALTER TABLE).
+    trilogy_stmt_t row_stmt = args->stmt_ctx->stmt;
+    row_stmt.column_count = (uint16_t)column_count;
+
+    while (1) {
+        rc = trilogy_stmt_read_full_row(&ctx->conn, &row_stmt, columns, values);
+
+        if (rc == TRILOGY_EOF) {
+            rc = TRILOGY_OK;
+            break;
+        }
+
+        if (rc != TRILOGY_OK) {
+            read_query_error(args, rc, "trilogy_stmt_read_row");
+            goto out;
+        }
+
+        if (NIL_P(rows)) {
+            continue;
+        }
+
+        for (uint64_t i = 0; i < column_count; i++) {
+            row_ruby_values[i] = rb_trilogy_cast_binary_value(values + i, column_info + i, args->cast_options);
+        }
+
+        append_result_row(rows, row_ruby_values, column_count, args->cast_options->flatten_rows);
+    }
+
+out:
+    ALLOCV_END(rb_columns);
+    ALLOCV_END(rb_column_info);
+    ALLOCV_END(rb_ruby_values);
+    ALLOCV_END(rb_values);
+    return rc;
+}
+
+static VALUE read_stmt_response(VALUE vargs)
+{
+    struct read_query_response_state *args = (void *)vargs;
+    struct trilogy_ctx *ctx = args->ctx;
+    struct trilogy_stmt_ctx *stmt_ctx = args->stmt_ctx;
+
+    struct timespec start;
+    get_timespec_monotonic(&start);
+
+    uint64_t column_count = 0;
+    int rc = stmt_recv_result(ctx, &column_count);
+    if (rc != TRILOGY_OK) {
+        return read_query_error(args, rc, "trilogy_stmt_execute_recv");
+    }
+
+    struct timespec finish;
+    get_timespec_monotonic(&finish);
+
+    double query_time = finish.tv_sec - start.tv_sec;
+    query_time += (double)(finish.tv_nsec - start.tv_nsec) / 1000000000.0;
+
+    VALUE column_names = 0;
+    VALUE rows = rb_ary_new();
+    VALUE last_insert_id = Qnil, affected_rows = Qnil;
+
+    if (column_count == 0) {
+        last_insert_id = ULL2NUM(ctx->conn.last_insert_id);
+        affected_rows = ULL2NUM(ctx->conn.affected_rows);
+    } else if (read_stmt_result_set(args, column_count, &column_names, rows) != TRILOGY_OK) {
+        return Qundef;
+    }
+
+    // A CALL can produce more result sets. Only the first is returned; the rest
+    // are read and discarded so the connection is ready for the next command.
+    while (ctx->conn.server_status & TRILOGY_SERVER_STATUS_MORE_RESULTS_EXISTS) {
+        uint64_t extra_column_count = 0;
+        rc = stmt_recv_result(ctx, &extra_column_count);
+        if (rc != TRILOGY_OK) {
+            return read_query_error(args, rc, "trilogy_stmt_execute_recv");
+        }
+
+        if (extra_column_count > 0 && read_stmt_result_set(args, extra_column_count, NULL, Qnil) != TRILOGY_OK) {
+            return Qundef;
+        }
+    }
+
+    stmt_ctx->affected_rows = ctx->conn.affected_rows;
+    stmt_ctx->last_insert_id = ctx->conn.last_insert_id;
+    stmt_ctx->stmt.warning_count = ctx->conn.warning_count;
+
+    return new_result(ctx, column_names, rows, query_time, affected_rows, last_insert_id);
+}
+
+static struct trilogy_stmt_ctx *get_stmt_ctx_for(VALUE self, VALUE rb_stmt)
+{
+    struct trilogy_stmt_ctx *stmt_ctx = get_stmt_ctx(rb_stmt);
+
+    if (stmt_ctx->connection != self) {
+        rb_raise(rb_eArgError, "statement was prepared on a different connection");
+    }
+
+    return stmt_ctx;
+}
+
+static VALUE rb_trilogy_stmt_execute(VALUE self, VALUE rb_stmt, VALUE binds)
+{
+    struct trilogy_stmt_ctx *stmt_ctx = get_stmt_ctx_for(self, rb_stmt);
+    struct trilogy_ctx *ctx = get_open_ctx(self);
+
+    if (trilogy_stmt_closed_p(stmt_ctx)) {
+        rb_raise(Trilogy_QueryError, "Attempted to execute a closed statement");
+    }
+
+    Check_Type(binds, T_ARRAY);
+    long bind_count = RARRAY_LEN(binds);
+
+    if (bind_count != stmt_ctx->stmt.parameter_count) {
+        rb_raise(rb_eArgError, "wrong number of bind parameters (given %ld, expected %u)", bind_count,
+                 (unsigned)stmt_ctx->stmt.parameter_count);
+    }
+
+    // String binds point into the Ruby strings' buffers until the execute packet
+    // has been built. Short strings keep their bytes inside the object itself, so
+    // the strings must stay alive and must also not be moved by GC compaction.
+    // The GC scans an ALLOCV buffer conservatively, which pins what it finds
+    // there; a Ruby Array would keep the strings alive but let them move.
+    // Only the GC reads this buffer, so it is volatile to stop the compiler
+    // from dropping the writes to it.
+    VALUE rb_bind_values = 0;
+    trilogy_binary_value_t *bind_values = NULL;
+    VALUE rb_pinned = 0;
+    volatile VALUE *pinned = NULL;
+
+    if (bind_count > 0) {
+        bind_values = ALLOCV_N(trilogy_binary_value_t, rb_bind_values, bind_count);
+        pinned = ALLOCV_N(VALUE, rb_pinned, bind_count);
+
+        for (long i = 0; i < bind_count; i++) {
+            stmt_bind_value(ctx, rb_ary_entry(binds, i), &bind_values[i], &pinned[i]);
+        }
+    }
+
+    start_command(ctx);
+
+    int rc = trilogy_stmt_execute_send(&ctx->conn, &stmt_ctx->stmt, TRILOGY_CURSOR_TYPE_NO_CURSOR, bind_values);
+
+    if (rc == TRILOGY_AGAIN) {
+        rc = flush_writes(ctx);
+    }
+
+    if (rb_bind_values) {
+        ALLOCV_END(rb_bind_values);
+    }
+
+    if (rb_pinned) {
+        ALLOCV_END(rb_pinned);
+    }
+
+    if (rc < 0) {
+        handle_trilogy_error(ctx, rc, "trilogy_stmt_execute_send");
+    }
+
+    RB_GC_GUARD(binds);
+    RB_GC_GUARD(rb_stmt);
+
+    return execute_read_response(ctx, read_stmt_response, stmt_ctx);
+}
+
+static VALUE rb_trilogy_stmt_close(VALUE self, VALUE rb_stmt)
+{
+    struct trilogy_stmt_ctx *stmt_ctx = get_stmt_ctx_for(self, rb_stmt);
+
+    if (trilogy_stmt_closed_p(stmt_ctx)) {
+        // Either already closed, or the connection is gone and took the
+        // statement with it.
+        stmt_ctx->closed = true;
+        return Qnil;
+    }
+
+    struct trilogy_ctx *ctx = get_ctx(self);
+    if (!stmt_closer_enqueue(stmt_ctx->closer, stmt_ctx->stmt.id)) {
+        rb_memerror();
+    }
+    stmt_ctx->closed = true;
+    if (!(ctx->conn.server_status & TRILOGY_SERVER_STATUS_MORE_RESULTS_EXISTS)) {
+        rb_trilogy_acquire_buffer(ctx);
+        int rc = drain_statement_closes(ctx);
+        rb_trilogy_release_buffer(ctx);
+        if (rc != TRILOGY_OK) {
+            if (!trilogy_error_recoverable_p(rc)) {
+                trilogy_sock_shutdown(ctx->conn.socket);
+            }
+            ERR_clear_error();
+        }
+    }
+
+    return Qnil;
+}
+
+static VALUE rb_trilogy_pending_statement_closes(VALUE self)
+{
+    struct trilogy_ctx *ctx = get_ctx(self);
+    return SIZET2NUM(ctx->stmt_closer ? ctx->stmt_closer->len : 0);
+}
+
+static VALUE rb_trilogy_stmt_connection(VALUE self) { return get_stmt_ctx(self)->connection; }
+
+static VALUE rb_trilogy_stmt_id(VALUE self) { return UINT2NUM(get_stmt_ctx(self)->stmt.id); }
+
+static VALUE rb_trilogy_stmt_param_count(VALUE self) { return UINT2NUM(get_stmt_ctx(self)->stmt.parameter_count); }
+
+static VALUE rb_trilogy_stmt_column_count(VALUE self) { return UINT2NUM(get_stmt_ctx(self)->stmt.column_count); }
+
+static VALUE rb_trilogy_stmt_warning_count(VALUE self) { return UINT2NUM(get_stmt_ctx(self)->stmt.warning_count); }
+
+static VALUE rb_trilogy_stmt_affected_rows(VALUE self) { return ULL2NUM(get_stmt_ctx(self)->affected_rows); }
+
+static VALUE rb_trilogy_stmt_last_insert_id(VALUE self) { return ULL2NUM(get_stmt_ctx(self)->last_insert_id); }
+
+static VALUE rb_trilogy_stmt_closed(VALUE self) { return trilogy_stmt_closed_p(get_stmt_ctx(self)) ? Qtrue : Qfalse; }
 
 static VALUE rb_trilogy_ping(VALUE self)
 {
     struct trilogy_ctx *ctx = get_open_ctx(self);
 
-    rb_trilogy_acquire_buffer(ctx);
+    start_command(ctx);
 
     int rc = trilogy_ping_send(&ctx->conn);
 
@@ -1239,6 +1888,7 @@ static VALUE rb_trilogy_close(VALUE self)
     struct trilogy_ctx *ctx = get_ctx(self);
 
     if (ctx->conn.socket == NULL) {
+        stmt_closer_detach(ctx);
         return Qnil;
     }
 
@@ -1271,6 +1921,7 @@ static VALUE rb_trilogy_close(VALUE self)
 
     rb_trilogy_release_buffer(ctx);
 
+    stmt_closer_detach(ctx);
     trilogy_free(&ctx->conn);
 
     return Qnil;
@@ -1309,6 +1960,9 @@ static VALUE rb_trilogy_discard(VALUE self)
     int rc = trilogy_discard(&ctx->conn);
     switch (rc) {
         case TRILOGY_OK:
+            // The statements belong to the parent's session; never send closes
+            // for them from here.
+            stmt_closer_detach(ctx);
             return Qtrue;
         case TRILOGY_SYSERR:
             trilogy_syserr_fail_str(errno, rb_str_new_cstr("Failed to discard connection"));
@@ -1412,6 +2066,22 @@ RUBY_FUNC_EXPORTED void Init_cext(void)
     rb_define_method(Trilogy, "next_result", rb_trilogy_next_result, 0);
     rb_define_method(Trilogy, "abandon_results!", rb_trilogy_abandon_results, 0);
     rb_define_method(Trilogy, "set_server_option", rb_trilogy_set_server_option, 1);
+    rb_define_private_method(Trilogy, "_prepare", rb_trilogy_prepare, 1);
+    rb_define_private_method(Trilogy, "_stmt_execute", rb_trilogy_stmt_execute, 2);
+    rb_define_private_method(Trilogy, "_stmt_close", rb_trilogy_stmt_close, 1);
+    rb_define_private_method(Trilogy, "pending_statement_closes", rb_trilogy_pending_statement_closes, 0);
+
+    Trilogy_Statement = rb_const_get(Trilogy, rb_intern("Statement"));
+    rb_global_variable(&Trilogy_Statement);
+    rb_undef_alloc_func(Trilogy_Statement);
+    rb_define_method(Trilogy_Statement, "connection", rb_trilogy_stmt_connection, 0);
+    rb_define_method(Trilogy_Statement, "id", rb_trilogy_stmt_id, 0);
+    rb_define_method(Trilogy_Statement, "param_count", rb_trilogy_stmt_param_count, 0);
+    rb_define_method(Trilogy_Statement, "column_count", rb_trilogy_stmt_column_count, 0);
+    rb_define_method(Trilogy_Statement, "warning_count", rb_trilogy_stmt_warning_count, 0);
+    rb_define_method(Trilogy_Statement, "affected_rows", rb_trilogy_stmt_affected_rows, 0);
+    rb_define_method(Trilogy_Statement, "last_insert_id", rb_trilogy_stmt_last_insert_id, 0);
+    rb_define_method(Trilogy_Statement, "closed?", rb_trilogy_stmt_closed, 0);
     rb_define_const(Trilogy, "TLS_VERSION_10", INT2NUM(TRILOGY_TLS_VERSION_10));
     rb_define_const(Trilogy, "TLS_VERSION_11", INT2NUM(TRILOGY_TLS_VERSION_11));
     rb_define_const(Trilogy, "TLS_VERSION_12", INT2NUM(TRILOGY_TLS_VERSION_12));
@@ -1497,6 +2167,22 @@ RUBY_FUNC_EXPORTED void Init_cext(void)
     id_from_errno = rb_intern("from_errno");
 
     rb_trilogy_cast_init();
+
+    cDate = rb_const_get(rb_cObject, rb_intern("Date"));
+    rb_global_variable(&cDate);
+    cDateTime = rb_const_get(rb_cObject, rb_intern("DateTime"));
+    rb_global_variable(&cDateTime);
+    cBigDecimal = rb_const_get(rb_cObject, rb_intern("BigDecimal"));
+    rb_global_variable(&cBigDecimal);
+
+    id_year = rb_intern("year");
+    id_month = rb_intern("month");
+    id_day = rb_intern("day");
+    id_hour = rb_intern("hour");
+    id_min = rb_intern("min");
+    id_sec = rb_intern("sec");
+    id_usec = rb_intern("usec");
+    id_to_s = rb_intern("to_s");
 
 // server_status flags
 #define XX(name, code) rb_const_set(Trilogy, rb_intern((char *)#name + strlen("TRILOGY_")), LONG2NUM(name));

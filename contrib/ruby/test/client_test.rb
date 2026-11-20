@@ -1,6 +1,27 @@
 require "test_helper"
 
 class ClientTest < TrilogyTest
+  {
+    query: ->(client) { client.query("SELECT 3") },
+    ping: ->(client) { client.ping },
+    change_db: ->(client) { client.change_db("test") },
+    set_server_option: ->(client) { client.set_server_option(Trilogy::SET_SERVER_MULTI_STATEMENTS_ON) },
+  }.each do |name, command|
+    [:next_result, :abandon_results!].each do |consume|
+      define_method("test_#{name}_rejects_unread_results_until_#{consume}") do
+        client = new_tcp_client(multi_statement: true)
+        assert_equal [[1]], client.query("SELECT 1; SELECT 2").rows
+        assert_raises(Trilogy::QueryError) { command.call(client) }
+        refute_predicate client, :closed?
+        client.public_send(consume)
+        command.call(client)
+        assert_equal [[4]], client.query("SELECT 4").rows
+      ensure
+        client&.close
+      end
+    end
+  end
+
   def test_trilogy_connected_host
     client = new_tcp_client
     # Since this method depends on the hostname of the machine,

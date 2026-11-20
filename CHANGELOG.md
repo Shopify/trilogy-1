@@ -3,6 +3,21 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
+## Unreleased
+
+### Added
+
+- Prepared statements in the Ruby bindings: `Trilogy#prepare` returns a `Trilogy::Statement` with `#execute`, `#close`,
+  `#closed?`, `#id`, `#param_count`, `#column_count`, `#warning_count`, `#affected_rows` and `#last_insert_id`.
+  Statements that are garbage collected without being closed are closed on the server before the connection's next
+  command. #105
+
+### Changed
+
+- Starting a command while results are unread now raises `Trilogy::QueryError` without closing the connection.
+  Previously it failed with `TRILOGY_INVALID_SEQUENCE_ID` and closed the connection. Consume results with
+  `next_result` or `abandon_results!` before starting another command.
+
 ## 2.13.3
 
 ### Fixed

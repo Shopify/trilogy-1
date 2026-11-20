@@ -4,6 +4,7 @@ require "socket"
 require "trilogy/version"
 require "trilogy/error"
 require "trilogy/result"
+require "trilogy/statement"
 require "trilogy/cext"
 require "trilogy/encoding"
 
@@ -17,16 +18,29 @@ class Trilogy
   private_constant :IO_TIMEOUT_ERROR
 
   def query(arg)
+    str = normalize_sql(arg, "query")
+    _query(str)
+  end
+
+  # Prepares +sql+ on the server and returns a Trilogy::Statement. Use +?+
+  # placeholders for parameters and pass their values to
+  # Trilogy::Statement#execute.
+  def prepare(arg)
+    str = normalize_sql(arg, "statement")
+    _prepare(str)
+  end
+
+  private def normalize_sql(arg, kind)
     str = String.try_convert(arg) or raise TypeError, "no implicit conversion of #{arg.class} into String"
     str = str.dup if str.equal?(arg)
     str.freeze
 
     str_encoding = str.encoding
     if @encoding != str_encoding && ::Encoding::BINARY != str_encoding && !(str.ascii_only? && @encoding.ascii_compatible?)
-      raise ::Encoding::CompatibilityError, "Trilogy connection uses #{@encoding} but the query was provided in #{str_encoding}"
+      raise ::Encoding::CompatibilityError, "Trilogy connection uses #{@encoding} but the #{kind} was provided in #{str_encoding}"
     end
 
-    _query(str)
+    str
   end
 
   def escape(arg)
@@ -46,7 +60,11 @@ class Trilogy
     NEVER = { Object => :never }.freeze
     IMMEDIATE = { Object => :immediate }.freeze
 
+    # Statement#execute and Statement#close run on the connection, so they
+    # take the same lock as the connection's public methods.
+    statement_methods = %i(_stmt_execute _stmt_close)
     synchronized_methods = Trilogy.public_instance_methods(false) - %i(closed? server_version)
+    synchronized_methods += statement_methods
     source = synchronized_methods.flat_map do |method|
       [
         "def #{method}(...)",
@@ -64,6 +82,7 @@ class Trilogy
       ]
     end
     class_eval(source.join(";"), __FILE__, __LINE__)
+    private(*statement_methods)
   end
 
   prepend(Synchronization)

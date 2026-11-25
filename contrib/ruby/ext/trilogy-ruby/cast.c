@@ -56,11 +56,8 @@ static const char *ruby_encoding_name_map[] = {
 
 static rb_encoding * encoding_for_charset(TRILOGY_CHARSET_t charset)
 {
-    if (RB_UNLIKELY(charset >= TRILOGY_CHARSET_MAX)) {
-        return rb_enc_find(ruby_encoding_name_map[trilogy_encoding_from_charset(charset)]);
-    }
-
     static rb_encoding * map[TRILOGY_CHARSET_MAX];
+
     if (RB_LIKELY(map[charset])) {
         return map[charset];
     }
@@ -76,7 +73,7 @@ static rb_encoding * encoding_for_charset(TRILOGY_CHARSET_t charset)
 static void cstr_from_value(char *buf, const trilogy_value_t *value, const char *errmsg)
 {
 
-    if (value->data_len > CAST_STACK_SIZE - 1) {
+    if (value->data_len > CAST_STACK_SIZE) {
         rb_raise(Trilogy_CastError, errmsg, (int)value->data_len, (char *)value->data);
     }
 

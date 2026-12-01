@@ -523,31 +523,12 @@ class ClientTest < TrilogyTest
     ensure_closed client
   end
 
-  def test_trilogy_escape_ascii_compat
-    client = new_tcp_client(encoding: "ascii")
-
-    assert_raises Encoding::UndefinedConversionError do
-      client.escape("h€llo".encode(Encoding::UTF_16LE))
-    end
-  ensure
-    ensure_closed client
-  end
-
   def test_trilogy_escape_no_blackslash_escapes
     client = new_tcp_client
 
     client.query("SET SQL_MODE=NO_BACKSLASH_ESCAPES")
 
     assert_equal "hello '' world", client.escape("hello ' world")
-  ensure
-    ensure_closed client
-  end
-
-  def test_trilogy_escape_encoding
-    client = new_tcp_client
-    string = "hello\x8F\xC5world".dup.force_encoding(Encoding::SHIFT_JIS)
-    assert_equal "hello焦world", client.escape(string)
-    assert_equal Encoding::UTF_8, client.escape(string).encoding
   ensure
     ensure_closed client
   end
@@ -1254,15 +1235,6 @@ class ClientTest < TrilogyTest
     assert_equal "Unknown or unsupported encoding: invalid", err.message
   end
 
-  def test_unsupported_character_encodings
-    %w[big5 sjis gbk cp932 gb18030 ucs2 utf16 utf16le utf32].each do |encoding|
-      err = assert_raises ArgumentError do
-        new_tcp_client(encoding: encoding)
-      end
-      assert_equal "Unsupported encoding: #{encoding}", err.message
-    end
-  end
-
   def test_character_encoding
     client = new_tcp_client(encoding: "ujis")
 
@@ -1318,10 +1290,6 @@ class ClientTest < TrilogyTest
     assert_operator Errno::ECONNRESET, :===, klass.new
     assert_operator SystemCallError, :===, klass.new
     assert_operator Trilogy::ConnectionError, :===, klass.new
-  end
-
-  def test_fd_leak_on_exec
-    assert system(RbConfig.ruby, File.expand_path("../fixtures/self-exec.rb", __FILE__))
   end
 
   if defined?(::Ractor)

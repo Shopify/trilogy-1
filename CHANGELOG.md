@@ -3,25 +3,11 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
-## 2.13.2
-
-### Fixed
-
-- Further harden charset handling when casting results.
-- `Trilogy#escape` now converts its argument to the connection encoding, and returns a string in the connection encoding. GHSA-744p-w4gc-m3gh
-
-### Changed
-
-- (BREAKING CHANGE) `Trilogy#query` no longer transcodes queries, and raises `Encoding::CompatibilityError` if the query is not in the connection encoding. Binary and ASCII-only queries are still accepted.
-- (BREAKING CHANGE) The `big5`, `sjis`, `gbk`, `cp932`, `gb18030`, `ucs2`, `utf16`, `utf16le` and `utf32` connection encodings are no longer supported, and raise `ArgumentError`.
-
 ## 2.13.1
 
 ### Fixed
 
 - Clear MORE\_RESULTS flag on error. #319
-- Gracefully handle invalid charset. #320
-- Zero initialize auth switch packet. #321
 
 ## 2.13.0
 
@@ -44,12 +30,6 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 ### Added
 
 - `trilogy_sockopt_t` now has a `void *privdata` field to allow passing extra info to the callbacks.
-
-## 2.12.5
-
-### Fixed
-
-- Properly set `FD_CLOEXEC` on trilogy sockets created by Ruby to avoid leaking file descriptor on `exec`.
 
 ## 2.12.4
 
@@ -244,9 +224,6 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
 ### Changed
   - Support Ruby's `memsize` callback
-
-### Fixed
-  - Ruby: Fixed a memory leak on freed connections
 
 ## 2.1.2
 

@@ -233,12 +233,51 @@ class PreparedStatementTest < TrilogyTest
     assert_equal [[2**64 - 1]], @client.query("SELECT unsigned_big_int_test FROM trilogy_test").rows
   end
 
-  def test_bind_integer_out_of_range
+  def test_bind_integers_at_and_past_the_64_bit_boundaries
     stmt = @client.prepare("SELECT ?")
 
-    assert_raises(RangeError) { stmt.execute(2**64) }
-    assert_raises(RangeError) { stmt.execute(-(2**63) - 1) }
-    assert_equal [[1]], stmt.execute(1).rows
+    assert_equal [[2**64 - 1]], stmt.execute(2**64 - 1).rows
+    assert_equal [[-(2**63)]], stmt.execute(-(2**63)).rows
+
+    # Past the boundaries the value is sent as a DECIMAL, and reads back as an
+    # equal BigDecimal.
+    [2**64, -(2**63) - 1, 10**80, -(10**80)].each do |value|
+      result = stmt.execute(value).rows.first.first
+      assert_kind_of BigDecimal, result
+      assert_equal value, result
+    end
+  end
+
+  def test_out_of_range_integer_binds_compare_like_the_text_protocol
+    @client.query("CREATE TEMPORARY TABLE unsigned_ids (id BIGINT UNSIGNED PRIMARY KEY)")
+    @client.query("INSERT INTO unsigned_ids VALUES (1), (#{2**64 - 1})")
+    @client.query("CREATE TEMPORARY TABLE signed_ids (id BIGINT PRIMARY KEY)")
+    @client.query("INSERT INTO signed_ids VALUES (1), (#{-(2**63)})")
+
+    in_list = "SELECT id FROM unsigned_ids WHERE id IN (%s, %s) ORDER BY id"
+    [[1, 2**64], [2**64 - 1, 2**64], [2**64, 2**64 + 1], [1, 10**80]].each do |a, b|
+      expected = @client.query(format(in_list, a, b)).rows
+      assert_equal expected, @client.prepare(format(in_list, "?", "?")).execute(a, b).rows, "IN (#{a}, #{b})"
+    end
+    assert_equal [[1]], @client.prepare(format(in_list, "?", "?")).execute(1, 2**64).rows
+
+    equal = "SELECT id FROM signed_ids WHERE id = %s"
+    [-(2**63), -(2**63) - 1, -(10**80)].each do |value|
+      expected = @client.query(format(equal, value)).rows
+      assert_equal expected, @client.prepare(format(equal, "?")).execute(value).rows, "id = #{value}"
+    end
+    assert_equal [], @client.prepare(format(equal, "?")).execute(-(2**63) - 1).rows
+  end
+
+  def test_out_of_range_integer_insert_is_rejected_by_the_server_in_strict_mode
+    @client.query("SET SESSION sql_mode = 'STRICT_ALL_TABLES'")
+    @client.query("CREATE TEMPORARY TABLE strict_ids (id BIGINT UNSIGNED)")
+    insert = @client.prepare("INSERT INTO strict_ids VALUES (?)")
+
+    text_error = assert_raises(Trilogy::ProtocolError) { @client.query("INSERT INTO strict_ids VALUES (#{2**64})") }
+    bind_error = assert_raises(Trilogy::ProtocolError) { insert.execute(2**64) }
+    assert_equal text_error.error_code, bind_error.error_code
+    assert_equal 0, @client.query("SELECT COUNT(*) FROM strict_ids").rows.first.first
   end
 
   def test_bind_time_date_and_datetime

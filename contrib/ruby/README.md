@@ -65,7 +65,9 @@ statement.close
 ```
 
 Parameters can be `nil`, `true`/`false`, `Integer`, `Float`, `String`, `BigDecimal`, `Time`, `DateTime` or `Date`.
-Strings are converted to the connection encoding; binary strings are sent as they are. Results are cast the same way
+Strings are converted to the connection encoding; binary strings are sent as they are. An `Integer` outside the
+64-bit range is sent as a `DECIMAL`, the type MySQL gives the same number in a text query, so it compares the same way
+as it would with `Trilogy#query`. Selecting one back returns an equal `BigDecimal`. Results are cast the same way
 as `Trilogy#query` results and honour `query_flags`, except for floating-point values as described below.
 `Time` and `DateTime` parameters are converted to UTC before binding, or to the local time zone when
 `QUERY_FLAGS_LOCAL_TIMEZONE` is set. `Date` parameters are unchanged.

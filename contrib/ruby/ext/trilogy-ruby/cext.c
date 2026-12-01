@@ -1454,6 +1454,18 @@ static void stmt_bind_string(struct trilogy_ctx *ctx, VALUE str, trilogy_binary_
     out->as.str.len = RSTRING_LEN(str);
 }
 
+// DECIMAL values are sent as their decimal digits. Like a string bind, the
+// value points into str's buffer, so str is stored in *pin first.
+static void stmt_bind_decimal(VALUE str, trilogy_binary_value_t *out, volatile VALUE *pin)
+{
+    str = rb_str_new_frozen(str);
+    *pin = str;
+
+    out->type = TRILOGY_TYPE_NEWDECIMAL;
+    out->as.str.data = RSTRING_PTR(str);
+    out->as.str.len = RSTRING_LEN(str);
+}
+
 static uint16_t stmt_bind_year(VALUE value)
 {
     int year = NUM2INT(rb_funcall(value, id_year, 0));
@@ -1482,12 +1494,22 @@ static void stmt_bind_value(struct trilogy_ctx *ctx, VALUE value, trilogy_binary
         out->as.int64 = NUM2LL(value);
         return;
     case T_BIGNUM:
+        // An Integer outside 64 bits is sent as a DECIMAL. That is the type MySQL
+        // gives the same literal in a text query, so it compares the same way:
+        // `id IN (1, 2**64)` matches 1. Unlike a string of digits, which MySQL
+        // may compare as a double, a DECIMAL compares exactly.
+        if (FIX2INT(rb_big_cmp(value, LL2NUM(LLONG_MIN))) < 0 ||
+            FIX2INT(rb_big_cmp(value, ULL2NUM(ULLONG_MAX))) > 0) {
+            stmt_bind_decimal(rb_big2str(value, 10), out, pin);
+            return;
+        }
+
         out->type = TRILOGY_TYPE_LONGLONG;
         if (FIX2INT(rb_big_cmp(value, LL2NUM(LLONG_MAX))) <= 0) {
-            out->as.int64 = NUM2LL(value); // raises RangeError below LLONG_MIN
+            out->as.int64 = NUM2LL(value);
         } else {
             out->is_unsigned = true;
-            out->as.uint64 = NUM2ULL(value); // raises RangeError above ULLONG_MAX
+            out->as.uint64 = NUM2ULL(value);
         }
         return;
     case T_FLOAT:
@@ -1528,11 +1550,7 @@ static void stmt_bind_value(struct trilogy_ctx *ctx, VALUE value, trilogy_binary
     if (rb_obj_is_kind_of(value, cBigDecimal)) {
         VALUE str = rb_funcall(value, id_to_s, 1, rb_str_new_cstr("F"));
         Check_Type(str, T_STRING);
-        str = rb_str_new_frozen(str);
-        *pin = str;
-        out->type = TRILOGY_TYPE_NEWDECIMAL;
-        out->as.str.data = RSTRING_PTR(str);
-        out->as.str.len = RSTRING_LEN(str);
+        stmt_bind_decimal(str, out, pin);
         return;
     }
 
